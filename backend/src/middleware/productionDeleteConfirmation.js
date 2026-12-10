@@ -1,9 +1,14 @@
 const Resource = require('../models/Resource');
+const { handleControllerError } = require('./errorHandler');
 
 /**
- * Middleware to enforce production resource deletion confirmation.
- * If resource environment is 'prod' and header X-Confirm-Delete is not 'true',
- * returns 403 Forbidden.
+ * Fast pre-flight for production deletion.
+ *
+ * Returns early 404 / 400 / 403 for the common cases. This check is NOT
+ * trusted for safety: the controller re-derives confirmation from the header
+ * and enforces it with a single atomic conditional delete
+ * (`environment: { $ne: 'prod' }` when unconfirmed), so an environment flip
+ * racing this middleware still cannot delete an unconfirmed prod record.
  */
 async function productionDeleteConfirmation(req, res, next) {
   try {
@@ -23,10 +28,7 @@ async function productionDeleteConfirmation(req, res, next) {
 
     next();
   } catch (err) {
-    if (err.name === 'CastError') {
-      return res.status(400).json({ error: 'Invalid resource ID' });
-    }
-    res.status(500).json({ error: 'Failed to check resource' });
+    handleControllerError(res, err, 'Failed to check resource');
   }
 }
 

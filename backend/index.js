@@ -4,8 +4,15 @@ const mongoose = require('mongoose');
 const Resource = require('./src/models/Resource');
 const resourceRoutes = require('./src/routes/resourceRoutes');
 const { port, mongoUri } = require('./src/config/env');
+const { notFound, errorHandler } = require('./src/middleware/errorHandler');
+const { logError } = require('./src/utils/logger');
 
 const app = express();
+
+// Plain query parsing only: bracket syntax (?owner[$ne]=x) can never become
+// nested objects / NoSQL operators. validateQuery provides a second layer.
+app.set('query parser', 'simple');
+
 const startServer = async () => {
   try {
     if (!mongoUri) {
@@ -13,9 +20,16 @@ const startServer = async () => {
       process.exit(1);
     }
 
-    // Connect to MongoDB Atlas using the existing MONGODB_URI
-    await mongoose.connect(mongoUri);
+    // Fail fast instead of hanging ~10-30s when Atlas is unreachable.
+    await mongoose.connect(mongoUri, {
+      serverSelectionTimeoutMS: 5000,
+      socketTimeoutMS: 10000,
+    });
     console.log('MongoDB connected');
+
+    mongoose.connection.on('error', (err) => logError('mongodb', err));
+    mongoose.connection.on('disconnected', () => console.error('MongoDB disconnected'));
+    mongoose.connection.on('reconnected', () => console.log('MongoDB reconnected'));
 
     // Create the resources collection if it doesn't exist
     await Resource.init(); // ensures model is registered; collection created lazily by Mongoose
@@ -27,14 +41,25 @@ const startServer = async () => {
     app.use('/api', resourceRoutes);
 
     app.get('/api/health', (req, res) => {
+      if (mongoose.connection.readyState !== 1) {
+        return res.status(503).json({
+          status: 'error',
+          timestamp: new Date().toISOString(),
+          database: 'disconnected',
+        });
+      }
       res.json({ status: 'ok', timestamp: new Date().toISOString() });
     });
+
+    // Consistent JSON for unknown routes and unhandled errors (incl. bad JSON).
+    app.use(notFound);
+    app.use(errorHandler);
 
     app.listen(port, () => {
       console.log(`Server running on port ${port}`);
     });
   } catch (err) {
-    console.error('Server failed to start:', err.message);
+    logError('startup', err);
     process.exit(1);
   }
 };

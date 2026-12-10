@@ -5,13 +5,13 @@ const validateResource = require('../middleware/validateResource');
 const productionDeleteConfirmation = require('../middleware/productionDeleteConfirmation');
 
 // All routes are prefixed with /api
-router.get('/resources', resourceController.list);
+router.get('/resources', validateResource.validateQuery, resourceController.list);
 router.get('/resources/:id', resourceController.show);
 router.post('/resources', validateResource.validateCreate, resourceController.create);
 router.put('/resources/:id', validateResource.validateUpdate, resourceController.update);
 router.delete('/resources/:id', productionDeleteConfirmation, resourceController.remove);
 
 router.get('/expired-resources', resourceController.expired);
-router.get('/costs/grouped-by-owner', resourceController.groupedCosts);
+router.get('/costs/grouped-by-owner', validateResource.validateQuery, resourceController.groupedCosts);
 
 module.exports = router;

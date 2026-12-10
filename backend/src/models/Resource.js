@@ -6,11 +6,13 @@ const ResourceSchema = new mongoose.Schema(
       type: String,
       required: [true, 'name is required'],
       trim: true,
+      maxlength: 120,
     },
     owner: {
       type: String,
       required: [true, 'owner is required'],
       trim: true,
+      maxlength: 120,
     },
     environment: {
       type: String,
