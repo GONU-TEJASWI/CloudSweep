@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const API_URL = 'http://localhost:5000/api'
@@ -42,7 +42,32 @@ function formatDate(value) {
   const date = new Date(value)
   return Number.isNaN(date.getTime())
     ? '—'
-    : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).format(date)
+    // UTC so the displayed date matches the backend's UTC start-of-day rule.
+    : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(date)
+}
+
+const EXPIRY_STATUS_META = {
+  active: { label: 'Active', className: 'status-active' },
+  'expiring-soon': { label: 'Expiring Soon', className: 'status-expiring-soon' },
+  expired: { label: 'Expired', className: 'status-expired' },
+}
+
+// Three-way status from the backend's computed fields, falling back to the
+// legacy isExpired boolean when expiryStatus is absent (older payloads).
+function getExpiryStatus(resource) {
+  if (resource?.expiryStatus && EXPIRY_STATUS_META[resource.expiryStatus]) return resource.expiryStatus
+  return resource?.isExpired ? 'expired' : 'active'
+}
+
+function formatDaysRemaining(resource) {
+  if (!resource?.expiryDate) return 'No expiry'
+  const days = resource.daysRemaining
+  if (typeof days !== 'number' || !Number.isFinite(days)) return ''
+  if (days === 0) return 'Expires today'
+  if (days === 1) return 'in 1 day'
+  if (days > 1) return `in ${days} days`
+  if (days === -1) return 'Expired 1 day ago'
+  return `Expired ${Math.abs(days)} days ago`
 }
 
 function Icon({ name, size = 18 }) {
@@ -52,6 +77,7 @@ function Icon({ name, size = 18 }) {
     chart: <><path d="M3 3v18h18" /><path d="m7 14 4-4 4 3 6-7" /></>,
     search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></>,
     plus: <><path d="M12 5v14M5 12h14" /></>,
+    clock: <><circle cx="12" cy="12" r="8.5" /><path d="M12 7v5l3.5 2" /></>,
     bell: <><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></>,
     cloud: <><path d="M7.5 18a4.5 4.5 0 1 1 .8-8.9A6 6 0 0 1 20 11a3.5 3.5 0 0 1-.5 7H7.5Z" /></>,
     edit: <><path d="m15 5 4 4M4 20l4-.8L19 8a2.1 2.1 0 0 0-3-3L5 16l-1 4Z" /></>,
@@ -67,19 +93,21 @@ function Icon({ name, size = 18 }) {
   )
 }
 
-function MetricCard({ label, value, note, icon, tone, loading }) {
+function MetricCard({ label, value, note, icon, tone, loading, unavailable = false }) {
   return (
     <article className="metric-card">
       <div className={`metric-icon ${tone}`}><Icon name={icon} size={19} /></div>
       <div className="metric-label">{label}</div>
-      <div className="metric-value">{loading ? <span className="skeleton skeleton-number" /> : value}</div>
+      <div className="metric-value">{loading ? <span className="skeleton skeleton-number" /> : unavailable ? '—' : value}</div>
       <div className="metric-note">{note}</div>
     </article>
   )
 }
 
-function StatusBadge({ expired }) {
-  return <span className={`status-badge ${expired ? 'status-expired' : 'status-active'}`}><span />{expired ? 'Expired' : 'Active'}</span>
+function StatusBadge({ resource }) {
+  const status = getExpiryStatus(resource)
+  const meta = EXPIRY_STATUS_META[status]
+  return <span className={`status-badge ${meta.className}`}><span />{meta.label}</span>
 }
 
 function DistributionChart({ resources }) {
@@ -150,7 +178,7 @@ function ResourceModal({ resource, onClose, onSave, saving }) {
   async function submit(event) {
     event.preventDefault()
     setFormError('')
-    if (!form.name.trim() || !form.owner.trim() || form.cost === '' || !form.expiryDate) {
+    if (!form.name.trim() || !form.owner.trim() || form.cost === '') {
       setFormError('Please complete every field before saving.')
       return
     }
@@ -159,7 +187,7 @@ function ResourceModal({ resource, onClose, onSave, saving }) {
       setFormError('Cost must be a valid non-negative number.')
       return
     }
-    await onSave({ ...form, name: form.name.trim(), owner: form.owner.trim(), cost })
+    await onSave({ ...form, name: form.name.trim(), owner: form.owner.trim(), cost, expiryDate: form.expiryDate || null })
   }
 
   return (
@@ -177,12 +205,162 @@ function ResourceModal({ resource, onClose, onSave, saving }) {
           </div>
           <div className="form-grid">
             <label>Monthly cost<input type="number" min="0" step="0.01" value={form.cost} onChange={event => update('cost', event.target.value)} placeholder="0.00" /></label>
-            <label>Expiry date<input type="date" value={form.expiryDate} onChange={event => update('expiryDate', event.target.value)} /></label>
+            <label>Expiry date (optional)<input type="date" value={form.expiryDate} onChange={event => update('expiryDate', event.target.value)} /></label>
           </div>
           {formError && <p className="inline-error">{formError}</p>}
           <div className="modal-actions"><button type="button" className="button button-muted" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary" disabled={saving}>{saving ? 'Saving…' : resource ? 'Save changes' : 'Add resource'}</button></div>
         </form>
       </section>
+    </div>
+  )
+}
+
+function ExpirySummary({ resources, loading, hasError, onViewAll, onRetry }) {
+  const expiringSoon = useMemo(
+    () =>
+      resources
+        .filter(resource => getExpiryStatus(resource) === 'expiring-soon')
+        .sort((a, b) => new Date(a.expiryDate) - new Date(b.expiryDate)),
+    [resources],
+  )
+  const soonest = expiringSoon.slice(0, 5)
+  const totalCost = expiringSoon.reduce((sum, resource) => sum + (Number(resource.cost) || 0), 0)
+  const nextExpiry = expiringSoon[0] || null
+
+  return (
+    <article className="panel expiry-summary" aria-label="Upcoming expiry summary">
+      <div className="panel-heading expiry-summary-heading">
+        <div className="expiry-summary-title"><span className="panel-icon expiry-summary-icon"><Icon name="clock" size={16} /></span><div><h2>Expiring soon</h2><p>Resources expiring within the next 7 days</p></div></div>
+        {expiringSoon.length > 0 && <button className="text-button" onClick={onViewAll}>View all</button>}
+      </div>
+      {loading ? (
+        <div className="chart-loading"><span className="spinner" />Checking upcoming expiries…</div>
+      ) : hasError && resources.length === 0 ? (
+        <div className="compact-empty expiry-summary-state"><span className="expiry-summary-state-icon expiry-summary-state-icon-error"><Icon name="bell" size={18} /></span><p>Upcoming expiry data is unavailable right now.</p><button className="text-button" onClick={onRetry}>Retry</button></div>
+      ) : expiringSoon.length === 0 ? (
+        <div className="compact-empty expiry-summary-state"><span className="expiry-summary-state-icon expiry-summary-state-icon-ok"><Icon name="cloud" size={18} /></span><p>Nothing expiring in the next 7 days.</p></div>
+      ) : (
+        <>
+          <div className="expiry-summary-stats">
+            <div className="expiry-stat"><span className="expiry-stat-value">{expiringSoon.length}</span><span className="expiry-stat-label">Expiring within 7 days</span></div>
+            <div className="expiry-stat"><span className="expiry-stat-value">{formatCost(totalCost)}</span><span className="expiry-stat-label">Monthly cost at risk</span></div>
+            <div className="expiry-stat"><span className="expiry-stat-value">{formatDate(nextExpiry.expiryDate)}</span><span className="expiry-stat-label">Next expiry ({formatDaysRemaining(nextExpiry)})</span></div>
+          </div>
+          <ul className="expiry-summary-list">
+            {soonest.map(resource => (
+              <li key={resource._id || resource.id || resource.name}>
+                <span className={'environment-tag env-' + resource.environment}>{resource.environment || '—'}</span>
+                <span className="expiry-summary-name">{resource.name || 'Unnamed resource'}</span>
+                <span className="expiry-summary-meta">{formatDate(resource.expiryDate)} · {formatDaysRemaining(resource)}</span>
+                <span className="expiry-summary-cost">{formatCost(resource.cost)}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </article>
+  )
+}
+
+function NotificationBell({ resources, loading, hasError, onRetry, onSelectAlert }) {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef(null)
+
+  const expired = useMemo(
+    () => resources.filter(resource => getExpiryStatus(resource) === 'expired').sort((a, b) => new Date(a.expiryDate) - new Date(b.expiryDate)),
+    [resources],
+  )
+  const expiringSoon = useMemo(
+    () => resources.filter(resource => getExpiryStatus(resource) === 'expiring-soon').sort((a, b) => new Date(a.expiryDate) - new Date(b.expiryDate)),
+    [resources],
+  )
+  const alertCount = expired.length + expiringSoon.length
+  const badgeLabel = alertCount > 99 ? '99+' : String(alertCount)
+
+  useEffect(() => {
+    if (!open) return undefined
+    function onPointerDown(event) {
+      if (wrapRef.current && !wrapRef.current.contains(event.target)) setOpen(false)
+    }
+    function onKeyDown(event) {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  function renderRows(items) {
+    return items.map(resource => (
+      <li key={resource._id || resource.id || resource.name}>
+        <button
+          type="button"
+          className="notification-row"
+          onClick={() => { setOpen(false); onSelectAlert(resource) }}
+        >
+          <span className="notification-avatar">{(resource.name || '?').slice(0, 1).toUpperCase()}</span>
+          <span className="notification-row-main">
+            <strong>{resource.name || 'Unnamed resource'}</strong>
+            <small>{resource.owner || 'Unassigned'} · {resource.environment || '—'} · {formatCost(resource.cost)}/mo</small>
+          </span>
+          <span className="notification-row-side">
+            <StatusBadge resource={resource} />
+            <small>{formatDaysRemaining(resource)}</small>
+          </span>
+        </button>
+      </li>
+    ))
+  }
+
+  return (
+    <div className="notification-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="icon-button notification-button"
+        aria-label={alertCount > 0 ? 'Expiry alerts: ' + alertCount : 'Expiry alerts: none'}
+        aria-haspopup="true"
+        aria-expanded={open}
+        onClick={() => setOpen(value => !value)}
+      >
+        <Icon name="bell" />
+        {alertCount > 0 && <span className="notification-count">{badgeLabel}</span>}
+      </button>
+      {open && (
+        <div className="notification-dropdown" aria-label="Expiry alerts">
+          <div className="notification-dropdown-head">
+            <strong>Expiry alerts</strong>
+            <span>{alertCount} active {alertCount === 1 ? 'alert' : 'alerts'}</span>
+          </div>
+          {loading ? (
+            <div className="chart-loading"><span className="spinner" />Checking expiry alerts…</div>
+          ) : hasError && resources.length === 0 ? (
+            <div className="notification-state">
+              <p>Expiry alerts are unavailable right now.</p>
+              <button className="text-button" onClick={() => { setOpen(false); onRetry() }}>Retry</button>
+            </div>
+          ) : alertCount === 0 ? (
+            <div className="notification-state">No expiry alerts — nothing expired or expiring soon.</div>
+          ) : (
+            <div className="notification-sections">
+              {expired.length > 0 && (
+                <section>
+                  <h3>Expired</h3>
+                  <ul>{renderRows(expired)}</ul>
+                </section>
+              )}
+              {expiringSoon.length > 0 && (
+                <section>
+                  <h3>Expiring soon</h3>
+                  <ul>{renderRows(expiringSoon)}</ul>
+                </section>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -210,6 +388,7 @@ function App() {
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
+  const [connectionState, setConnectionState] = useState('loading') // 'loading' | 'connected' | 'disconnected'
   const [notice, setNotice] = useState('')
   const [search, setSearch] = useState('')
   const [environmentFilter, setEnvironmentFilter] = useState('all')
@@ -231,7 +410,9 @@ function App() {
       setResources(getArray(resourceData, 'resources'))
       setExpiredResources(getArray(expiredData, 'expired resources'))
       setOwnerCosts(getArray(costData, 'grouped costs'))
+      setConnectionState('connected')
     } catch (loadError) {
+      setConnectionState('disconnected')
       setError(loadError.message || 'Unable to load dashboard data.')
     } finally {
       setLoading(false)
@@ -244,19 +425,23 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [loadDashboard])
   useEffect(() => {
+    const intervalId = window.setInterval(() => loadDashboard(true), 60000)
+    return () => window.clearInterval(intervalId)
+  }, [loadDashboard])
+  useEffect(() => {
     if (!notice) return undefined
     const timer = window.setTimeout(() => setNotice(''), 3500)
     return () => window.clearTimeout(timer)
   }, [notice])
 
-  const activeResources = resources.filter(resource => !resource.isExpired)
+  const nonExpiredResources = resources.filter(resource => !resource.isExpired)
   const totalCost = resources.reduce((sum, resource) => sum + (Number(resource.cost) || 0), 0)
   const expiredCost = expiredResources.reduce((sum, resource) => sum + (Number(resource.cost) || 0), 0)
   const filteredResources = useMemo(() => resources.filter(resource => {
     const query = search.trim().toLowerCase()
     const matchesSearch = !query || `${resource.name || ''} ${resource.owner || ''}`.toLowerCase().includes(query)
     const matchesEnvironment = environmentFilter === 'all' || resource.environment === environmentFilter
-    const matchesStatus = statusFilter === 'all' || (statusFilter === 'expired' ? resource.isExpired : !resource.isExpired)
+    const matchesStatus = statusFilter === 'all' || getExpiryStatus(resource) === statusFilter
     return matchesSearch && matchesEnvironment && matchesStatus
   }), [resources, search, environmentFilter, statusFilter])
 
@@ -318,7 +503,7 @@ function App() {
           <a className="nav-item" href="#costs"><Icon name="chart" />Cost insights</a>
         </nav>
         <div className="sidebar-bottom">
-          <div className="sidebar-status"><span className="online-dot" /><span><b>All systems operational</b><small>CloudSweep API connected</small></span></div>
+          <div className="sidebar-status"><span className={connectionState === 'connected' ? 'online-dot' : connectionState === 'disconnected' ? 'online-dot offline-dot' : 'online-dot loading-dot'} /><span>{connectionState === 'connected' ? <><b>All systems operational</b><small>CloudSweep API connected</small></> : connectionState === 'disconnected' ? <><b>API disconnected</b><small>CloudSweep API unavailable</small></> : <><b>Connecting…</b><small>Checking CloudSweep API</small></>}</span></div>
           <div className="profile"><div className="avatar">CS</div><div><b>CloudSweep</b><small>Workspace admin</small></div><span className="profile-menu">•••</span></div>
         </div>
       </aside>
@@ -326,7 +511,7 @@ function App() {
       <main className="main-content">
         <header className="topbar">
           <div className="breadcrumb">Workspace <span>/</span> <b>Overview</b></div>
-          <div className="topbar-actions"><span className="live-indicator"><i /> Live data</span><button className="icon-button notification-button" aria-label="Notifications"><Icon name="bell" /></button><div className="avatar avatar-small">CS</div></div>
+          <div className="topbar-actions"><span className="live-indicator"><i className={connectionState === 'connected' ? '' : connectionState === 'disconnected' ? 'offline-dot' : 'loading-dot'} />{connectionState === 'connected' ? 'Live data' : connectionState === 'disconnected' ? 'Disconnected' : 'Connecting…'}</span><NotificationBell resources={resources} loading={loading} hasError={connectionState === 'disconnected'} onRetry={() => loadDashboard(true)} onSelectAlert={alert => { setStatusFilter(getExpiryStatus(alert)); setSearch(''); setEnvironmentFilter('all'); document.getElementById('resources')?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }} /><div className="avatar avatar-small">CS</div></div>
         </header>
 
         <div className="page-content" id="overview">
@@ -339,27 +524,29 @@ function App() {
           {notice && <div className="alert alert-success" role="status"><span className="success-check">✓</span>{notice}<button className="alert-close" onClick={() => setNotice('')} aria-label="Dismiss notification"><Icon name="close" size={16} /></button></div>}
 
           <section className="metric-grid" aria-label="Resource summary">
-            <MetricCard label="Total resources" value={resources.length} note="Across all environments" icon="layers" tone="violet" loading={loading} />
-            <MetricCard label="Active resources" value={activeResources.length} note="Currently running" icon="cloud" tone="green" loading={loading} />
-            <MetricCard label="Expired resources" value={expiredResources.length} note="Review for cleanup" icon="bell" tone="orange" loading={loading} />
-            <MetricCard label="Total monthly cost" value={formatCost(totalCost)} note="Across all resources" icon="chart" tone="blue" loading={loading} />
-            <MetricCard label="Expired resource cost" value={formatCost(expiredCost)} note="Potential savings" icon="arrow" tone="red" loading={loading} />
+            <MetricCard label="Total resources" value={resources.length} note="Across all environments" icon="layers" tone="violet" loading={loading} unavailable={connectionState === 'disconnected' && resources.length === 0} />
+            <MetricCard label="Non-Expired Resources" value={nonExpiredResources.length} note="Includes Expiring Soon" icon="cloud" tone="green" loading={loading} unavailable={connectionState === 'disconnected' && resources.length === 0} />
+            <MetricCard label="Expired resources" value={expiredResources.length} note="Review for cleanup" icon="bell" tone="orange" loading={loading} unavailable={connectionState === 'disconnected' && expiredResources.length === 0} />
+            <MetricCard label="Total monthly cost" value={formatCost(totalCost)} note="Across all resources" icon="chart" tone="blue" loading={loading} unavailable={connectionState === 'disconnected' && resources.length === 0} />
+            <MetricCard label="Expired resource cost" value={formatCost(expiredCost)} note="Potential savings" icon="arrow" tone="red" loading={loading} unavailable={connectionState === 'disconnected' && expiredResources.length === 0} />
           </section>
+
+          <ExpirySummary resources={resources} loading={loading} hasError={connectionState === 'disconnected'} onRetry={() => loadDashboard(true)} onViewAll={() => { setStatusFilter('expiring-soon'); setSearch(''); setEnvironmentFilter('all'); document.getElementById('resources')?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }} />
 
           <section className="insights-grid" id="costs">
             <article className="panel">
               <div className="panel-heading"><div><h2>Resource distribution</h2><p>Resources by environment</p></div><span className="panel-icon"><Icon name="grid" /></span></div>
-              {loading ? <div className="chart-loading"><span className="spinner" />Loading distribution…</div> : <DistributionChart resources={resources} />}
+              {loading ? <div className="chart-loading"><span className="spinner" />Loading distribution…</div> : connectionState === 'disconnected' && resources.length === 0 ? <div className="chart-empty">Distribution unavailable — API disconnected</div> : <DistributionChart resources={resources} />}
             </article>
             <article className="panel">
               <div className="panel-heading"><div><h2>Cost by owner</h2><p>Monthly spend breakdown</p></div><span className="panel-icon"><Icon name="chart" /></span></div>
-              {loading ? <div className="chart-loading"><span className="spinner" />Loading cost analysis…</div> : <CostChart costs={ownerCosts} />}
+              {loading ? <div className="chart-loading"><span className="spinner" />Loading cost analysis…</div> : connectionState === 'disconnected' && ownerCosts.length === 0 ? <div className="chart-empty">Cost analysis unavailable — API disconnected</div> : <CostChart costs={ownerCosts} />}
             </article>
           </section>
 
           <section className="panel owner-panel">
             <div className="panel-heading"><div><h2>Owner cost breakdown</h2><p>Compare active and expired resource spend</p></div><span className="table-count">{ownerCosts.length} owners</span></div>
-            {loading ? <div className="chart-loading"><span className="spinner" />Loading owner costs…</div> : ownerCosts.length === 0 ? <div className="compact-empty">No owner cost data to display yet.</div> : (
+            {loading ? <div className="chart-loading"><span className="spinner" />Loading owner costs…</div> : connectionState === 'disconnected' && ownerCosts.length === 0 ? <div className="compact-empty">Owner cost data unavailable — API disconnected.</div> : ownerCosts.length === 0 ? <div className="compact-empty">No owner cost data to display yet.</div> : (
               <div className="owner-table-wrap"><table className="owner-table"><thead><tr><th>OWNER</th><th>ACTIVE COST</th><th>EXPIRED COST</th><th>TOTAL COST</th></tr></thead><tbody>
                 {ownerCosts.map((item, index) => <tr key={item.owner || index}><td><span className="owner-avatar">{(item.owner || '?').slice(0, 1).toUpperCase()}</span><strong>{item.owner || 'Unassigned'}</strong></td><td>{formatCost(item.active)}</td><td className={Number(item.expired) > 0 ? 'expired-value' : ''}>{formatCost(item.expired)}</td><td className="total-value">{formatCost(item.total)}</td></tr>)}
               </tbody></table></div>
@@ -371,7 +558,7 @@ function App() {
             <div className="toolbar">
               <label className="search-box"><Icon name="search" size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search resources or owners…" aria-label="Search resources or owners" />{search && <button className="clear-search" onClick={() => setSearch('')} aria-label="Clear search"><Icon name="close" size={15} /></button>}</label>
               <label className="filter-select"><span>Environment</span><select value={environmentFilter} onChange={event => setEnvironmentFilter(event.target.value)}><option value="all">All environments</option>{ENVIRONMENTS.map(environment => <option key={environment} value={environment}>{environment}</option>)}</select></label>
-              <label className="filter-select"><span>Status</span><select value={statusFilter} onChange={event => setStatusFilter(event.target.value)}><option value="all">All statuses</option><option value="active">Active</option><option value="expired">Expired</option></select></label>
+              <label className="filter-select"><span>Status</span><select value={statusFilter} onChange={event => setStatusFilter(event.target.value)}><option value="all">All statuses</option><option value="active">Active</option><option value="expiring-soon">Expiring soon</option><option value="expired">Expired</option></select></label>
             </div>
             {loading ? <div className="table-loading"><span className="spinner" />Loading your resources…</div> : error && resources.length === 0 ? (
               <div className="empty-state filtered-empty"><h3>Resources are unavailable</h3><p>We couldn’t load your resource data. Check the API connection and try again.</p><button className="text-button" onClick={() => loadDashboard(true)}>Retry loading</button></div>
@@ -388,14 +575,14 @@ function App() {
                     <td className="muted-cell">{resource.owner || '—'}</td>
                     <td><span className={`environment-tag env-${resource.environment}`}>{resource.environment || '—'}</span></td>
                     <td className="cost-cell">{formatCost(resource.cost)}</td>
-                    <td className="muted-cell">{formatDate(resource.expiryDate)}</td>
-                    <td><StatusBadge expired={Boolean(resource.isExpired)} /></td>
+                    <td className="muted-cell"><span className="expiry-date-cell">{formatDate(resource.expiryDate)}<small>{formatDaysRemaining(resource)}</small></span></td>
+                    <td><StatusBadge resource={resource} /></td>
                     <td><div className="row-actions"><button className="icon-button action-button" onClick={() => { setModalResource(resource); setShowResourceModal(true) }} aria-label={`Edit ${resource.name}`}><Icon name="edit" size={16} /></button><button className="icon-button action-button delete-action" onClick={() => setDeleteResource(resource)} aria-label={`Delete ${resource.name}`}><Icon name="trash" size={16} /></button></div></td>
                   </tr>
                 })}
               </tbody></table></div>
             )}
-            {!loading && resources.length > 0 && <div className="table-footer"><span>Showing <b>{filteredResources.length}</b> of <b>{resources.length}</b> resources</span><span>Data synced with CloudSweep API</span></div>}
+            {!loading && resources.length > 0 && <div className="table-footer"><span>Showing <b>{filteredResources.length}</b> of <b>{resources.length}</b> resources</span><span>{connectionState === 'disconnected' ? 'Showing last loaded data — API disconnected' : 'Data synced with CloudSweep API'}</span></div>}
           </section>
 
           <footer className="page-footer"><span>CloudSweep <span>·</span> Cloud resource management</span><span>Built for a more efficient cloud.</span></footer>

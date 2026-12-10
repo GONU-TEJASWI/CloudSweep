@@ -319,3 +319,82 @@ test('groupedCosts: __proto__ and constructor owners aggregate correctly, no pol
   assert.equal({}.total, undefined);
   assert.equal(Object.prototype.total, undefined);
 });
+
+// --- expiry computed fields (additive; seeded relative to the real clock) ---
+
+// UTC midday, `days` from today: avoids midnight flakiness while keeping the
+// UTC start-of-day difference exact.
+function expiryInDays(days) {
+  const d = new Date();
+  d.setUTCHours(12, 0, 0, 0);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d;
+}
+
+test('list: responses carry expiryStatus + daysRemaining (expired/today/+3/+8/none)', async () => {
+  seed({ _id: 'e-exp', expiryDate: expiryInDays(-2) });
+  seed({ _id: 'e-today', expiryDate: expiryInDays(0) });
+  seed({ _id: 'e-soon', expiryDate: expiryInDays(3) });
+  seed({ _id: 'e-active', expiryDate: expiryInDays(8) });
+  seed({ _id: 'e-none', expiryDate: null });
+  const res = mockRes();
+
+  await controller.list({ query: {}, headers: {} }, res);
+
+  assert.equal(res.statusCode, 200);
+  const byId = Object.fromEntries(res.body.map((r) => [r._id, r]));
+  assert.equal(byId['e-exp'].expiryStatus, 'expired');
+  assert.equal(byId['e-exp'].daysRemaining, -2);
+  assert.equal(byId['e-exp'].isExpired, true);
+  assert.equal(byId['e-today'].expiryStatus, 'expiring-soon');
+  assert.equal(byId['e-today'].daysRemaining, 0);
+  assert.equal(byId['e-today'].isExpired, false);
+  assert.equal(byId['e-soon'].expiryStatus, 'expiring-soon');
+  assert.equal(byId['e-soon'].daysRemaining, 3);
+  assert.equal(byId['e-active'].expiryStatus, 'active');
+  assert.equal(byId['e-active'].daysRemaining, 8);
+  assert.equal(byId['e-none'].expiryStatus, 'active');
+  assert.equal(byId['e-none'].daysRemaining, null);
+  assert.equal(byId['e-none'].isExpired, false);
+});
+
+test('show: response carries expiryStatus + daysRemaining', async () => {
+  seed({ _id: 's1', expiryDate: expiryInDays(5) });
+  const res = mockRes();
+
+  await controller.show({ params: { id: 's1' }, headers: {} }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.expiryStatus, 'expiring-soon');
+  assert.equal(res.body.daysRemaining, 5);
+  assert.equal(res.body.isExpired, false);
+});
+
+test('expired endpoint: still returns only truly expired resources (regression)', async () => {
+  seed({ _id: 'x-exp', expiryDate: expiryInDays(-1) });
+  seed({ _id: 'x-today', expiryDate: expiryInDays(0) });
+  seed({ _id: 'x-soon', expiryDate: expiryInDays(2) });
+  seed({ _id: 'x-none', expiryDate: null });
+  const res = mockRes();
+
+  await controller.expired({ query: {}, headers: {} }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.map((r) => r._id), ['x-exp']);
+  assert.equal(res.body[0].expiryStatus, 'expired');
+  assert.equal(res.body[0].daysRemaining, -1);
+});
+
+test('groupedCosts regression: expiring-soon cost still counts in the active bucket', async () => {
+  seed({ _id: 'g1', owner: 'team-x', cost: 40, expiryDate: expiryInDays(3) });
+  seed({ _id: 'g2', owner: 'team-x', cost: 10, expiryDate: expiryInDays(-1) });
+  const res = mockRes();
+
+  await controller.groupedCosts({ query: {}, headers: {} }, res);
+
+  assert.equal(res.statusCode, 200);
+  const entry = res.body.find((e) => e.owner === 'team-x');
+  assert.equal(entry.active, 40);
+  assert.equal(entry.expired, 10);
+  assert.equal(entry.total, 50);
+});

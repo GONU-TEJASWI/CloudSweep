@@ -17,7 +17,9 @@ const resourceController = {
       if (typeof owner === 'string' && owner !== '') filter.owner = owner;
 
       const resources = await Resource.find(filter).sort({ createdAt: -1 });
-      const data = resources.map(withComputedExpiry);
+      // Arrow wrapper: bare `.map(withComputedExpiry)` would pass (index, array)
+      // into withComputedExpiry's optional `now` parameter.
+      const data = resources.map((r) => withComputedExpiry(r));
       res.json(data);
     } catch (err) {
       handleControllerError(res, err, 'Failed to fetch resources');
@@ -142,7 +144,7 @@ const resourceController = {
       const resources = await Resource.find().sort({ createdAt: -1 });
       const data = resources
         .filter((r) => isExpired(r.expiryDate))
-        .map(withComputedExpiry);
+        .map((r) => withComputedExpiry(r));
       res.json(data);
     } catch (err) {
       handleControllerError(res, err, 'Failed to fetch expired resources');
