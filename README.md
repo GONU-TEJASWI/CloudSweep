@@ -1,6 +1,6 @@
 # CloudSweep
 
-A MERN dashboard for tracking cloud resource **records** and their **estimated monthly costs** — with expiry alerts, cost recommendations, budget monitoring, activity history, and safe CSV exports.
+A MERN dashboard for tracking cloud resource **records** and their **estimated monthly costs** — with expiry alerts, cost recommendations, budget monitoring, activity history, and CSV exports with formula-prefix neutralization.
 
 > **Scope, stated plainly:** CloudSweep manages records you enter (name, owner, environment, estimated monthly cost in USD, optional expiry date) in MongoDB. It does **not** call AWS, Azure, or GCP APIs, and it does not create, modify, deploy, or delete real cloud infrastructure. Costs are user-entered monthly estimates, not billed amounts from a provider.
 
@@ -25,7 +25,6 @@ A MERN dashboard for tracking cloud resource **records** and their **estimated m
 - [CSV Export Safety](#csv-export-safety)
 - [Testing](#testing)
 - [Screenshots](#screenshots)
-- [Demo Video](#demo-video)
 - [AI-Assisted Development & CodeZero Experience](#ai-assisted-development--codezero-experience)
 - [Known Limitations & Future Improvements](#known-limitations--future-improvements)
 
@@ -50,11 +49,11 @@ CloudSweep addresses these as a focused records-and-insight tool: a single Mongo
 - **Monthly Budget Monitoring.** A single persisted monthly budget (MongoDB singleton) with current estimated spend, remaining/over amount, utilisation percentage, and `under-budget` / `warning` (≥80%) / `exceeded` (≥100%) states — including an honest “not configured” state instead of misleading zeroes.
 - **Persistent Activity Logs.** Successful creates, updates, and deletions are recorded with resource name, action, environment, timestamp, and full before/after snapshots (allow-listed fields only). History survives deletion of the resource itself. If logging ever fails, the operation still succeeds, the API flags `activityRecorded: false`, and the dashboard shows a visible warning.
 - **Six CSV exports from live data.** Resources (all / filtered), expired only, expiring-soon only, owner cost summary, and recommendations — generated in the browser from already-loaded API data with formula-injection neutralisation, proper quoting, CRLF line endings, and a UTF-8 BOM.
-- **Production safeguards by design.** Atomic conditional deletes, a production-environment downgrade block, conditional updates with conflict detection, and strict no-coercion validation (see [safeguards](#production-resource-deletion-safeguards)). These are record-level safeguards inside this application — there is no authentication, so they protect against accidents and races, not against a malicious authenticated user (there are none).
-- **Connection-aware dashboard.** Loading, disconnected, and last-known-data states instead of blank screens; background refresh every 60 seconds; per-panel error handling so one failing endpoint never blanks the whole page.
-- **Credential-safe logging.** Server errors are logged through a redactor that scrubs MongoDB URIs and sensitive keys; API clients only ever receive generic messages.
+- **Production safeguards by design.** Atomic conditional deletes, a production-environment downgrade block, conditional updates with conflict detection, and strict no-coercion validation (see [safeguards](#production-resource-deletion-safeguards)). These are record-level safeguards inside this unauthenticated application, not access controls or protection against hostile network requests.
+- **Connection-aware dashboard.** Loading, disconnected, and last-known-data states instead of blank screens; background refresh every 60 seconds; per-panel error handling isolates endpoint failures.
+- **Credential-redacting error logs.** The error logger redacts MongoDB URI credentials and sensitive-key values it recognizes; unexpected server errors receive generic client-facing messages.
 
-**Why it stands out:** most portfolio cloud dashboards either call real providers (needs accounts/keys) or render static mock data. CloudSweep takes the honest middle path — a CRUD + insight service over *records*, with careful record-level safety engineering (atomicity, race handling, injection-safe exports, redacted logs) that is usually skipped, and a test suite that proves the rules instead of asserting adjectives.
+**Why it stands out:** most portfolio cloud dashboards either call real providers (needs accounts/keys) or render static mock data. CloudSweep takes the honest middle path — a CRUD + insight service over *records*, with record-level controls (atomic updates, race handling, CSV formula-prefix neutralization, and redacted error logging) alongside tests for the documented behavior.
 
 ## Technology Stack
 
@@ -120,7 +119,18 @@ Key architectural points:
 ```
 CloudSweep/
 ├── README.md                  ← you are here
-├── docs/                      ← currently empty (screenshot/video placeholders point here)
+├── docs/
+│   └── screenshots/           ← 10 project-feature and automated-test screenshots
+│       ├── activity-history.png
+│       ├── backend-test-results.png
+│       ├── budget-monitoring.png
+│       ├── cost-insights.png
+│       ├── cost-recommendations.png
+│       ├── dashboard-overview.png
+│       ├── expiry-alerts.png
+│       ├── frontend-test-results.png
+│       ├── production-safeguard.png
+│       └── resource-inventory.png
 ├── backend/
 │   ├── .env.example           ← safe placeholder config (copy to .env; never commit .env)
 │   ├── index.js               ← Express app: Mongo connect, routers, /api/health, error handling
@@ -181,8 +191,8 @@ Tests are colocated with the code they cover (`*.test.js` next to each module) a
 
 ```bash
 # 1. Clone and install (Windows PowerShell/cmd spellings shown; POSIX shells: drop ".cmd")
-git clone <your-fork-url> cloudsweep
-cd cloudsweep
+git clone https://github.com/GONU-TEJASWI/CloudSweep.git
+cd CloudSweep
 npm.cmd --prefix backend install
 npm.cmd --prefix frontend install
 
@@ -234,7 +244,7 @@ The frontend has **no** environment variables — its API base URL is hardcoded 
 
 ## API Endpoints
 
-All routes are under `/api`. Requests and responses are JSON. Errors always use one shape: `{ "error": "<message>" }`. Validation is strict and **never coerces** values: wrong types (string numbers, nulls, booleans, arrays, objects) are rejected with `400`; repeated query params (`?owner=a&owner=b`) and bracket/operator syntax (`?owner[$ne]=x`) are rejected before they can reach a query (the app also uses Express’s `simple` query parser as defence in depth). Unknown routes return `404` JSON; unexpected failures return a generic `500` (details are logged server-side through the redacting logger, never sent to the client).
+All routes are under `/api`. Requests and responses are JSON. Errors use one shape: `{ "error": "<message>" }`. Validation rejects wrong types (string numbers, nulls, booleans, arrays, objects) with `400` rather than coercing them. Repeated query params (`?owner=a&owner=b`) and bracket/operator syntax (`?owner[$ne]=x`) are rejected; Express's `simple` query parser also treats bracket notation as literal query keys. Unknown routes return `404` JSON; unexpected failures return a generic `500`, with error details logged through the credential-redacting logger rather than included in the response.
 
 | # | Method | Path | Description | Notes |
 |---|---|---|---|---|
@@ -268,11 +278,11 @@ curl -X DELETE http://localhost:5000/api/resources/<id> \
 
 ## Production Resource Deletion Safeguards
 
-Deleting production records is the one irreversible action in CloudSweep, so it is protected in depth at the record level — every layer is independently tested. (These safeguards protect records inside this application against accidents and races. The app has no authentication and makes no network-level security claims; see [Limitations](#known-limitations--future-improvements).)
+Deleting a production record from CloudSweep's inventory is an irreversible, high-impact action. The application uses multiple record-level checks and an atomic conditional database operation; automated tests cover key delete and update safeguards. These controls are not authentication or network security. See [Limitations](#known-limitations--future-improvements).
 
 1. **Pre-flight middleware (fast path only).** `productionDeleteConfirmation` returns early `404` (missing), `400` (malformed id), or `403` (production record without `X-Confirm-Delete: true`). Its own code documents that it is **not trusted for safety** — it exists for clear, immediate errors.
-2. **Atomic conditional delete (the actual guarantee).** The controller re-derives confirmation from the header itself and issues a **single** `findOneAndDelete`. Without confirmation the filter is `{ _id, environment: { $ne: 'prod' } }` — a production document can never match, so it is never deleted (and never needs “restoring” after a race). An environment flip racing the middleware therefore cannot sneak an unconfirmed production delete through. Outcomes are distinguished precisely: `404` missing vs `403` protected-production vs `409` concurrent modification.
-3. **Downgrade + race protection on update.** A production record can never be re-labelled to `dev`/`staging` via PUT (`403` — this closes the classic bypass where you downgrade first, then delete without confirmation). Updates use a conditional write `{ _id, environment: <as-read> }`; losing the race yields `409` instead of silently overwriting.
+2. **Atomic conditional delete.** The controller checks the confirmation header itself and issues a **single** `findOneAndDelete`. Without confirmation the filter is `{ _id, environment: { $ne: 'prod' } }`, excluding records still marked `prod` when the database operation runs. This conditional operation also handles an environment change between the pre-flight check and deletion. Outcomes distinguish `404` missing, `403` protected-production, and `409` concurrent modification.
+3. **Downgrade + race protection on update.** The API rejects attempts to change a production record to `dev`/`staging` (`403`). Updates use a conditional write `{ _id, environment: <as-read> }`; losing the race yields `409` instead of silently overwriting.
 
 In the UI, production deletion additionally requires an explicit confirmation modal in the dashboard before the `X-Confirm-Delete: true` header is sent. Blocked, missing, and conflicted operations record **no** activity entry — only successful mutations are logged.
 
@@ -311,7 +321,7 @@ Threshold decisions use the **unrounded** percentage; the displayed percentage i
 
 ### Activity logging (failure behaviour)
 
-Activity is recorded **after** a successful mutation (create → after-snapshot; update → before+after; delete → before-snapshot). If persistence fails, the completed operation is **never rolled back**: the server logs the failure through the redacting logger, the response gains `"activityRecorded": false`, and the dashboard shows a visible, dismissible warning that the history entry is missing. Snapshots are allow-listed to safe resource fields (`_id`, name, owner, environment, cost, expiryDate, timestamps) — headers, bodies, credentials, and connection strings are never stored.
+Activity is recorded **after** a successful mutation (create → after-snapshot; update → before+after; delete → before-snapshot). If persistence fails, the completed operation is **not rolled back**: the server logs the failure through the redacting logger, the response gains `"activityRecorded": false`, and the dashboard shows a visible, dismissible warning that the history entry is missing. Snapshots select only allow-listed resource fields (`_id`, name, owner, environment, cost, expiryDate, timestamps); request headers, bodies, credentials, and connection strings are excluded.
 
 ## CSV Export Safety
 
@@ -342,7 +352,7 @@ Last verified during development on 2026-12-11, and re-verified for this README 
 - **Backend: 151 passed / 0 failed** across 11 test files — strict validation (no coercion anywhere), UTC expiry engine, credential-redacting logger, resource controller (including production-delete atomicity, downgrade block, conditional-update conflicts, grouped-cost prototype safety, recommendations endpoint, and activity recording incl. failure-flag paths), recommendation rules and boundaries, budget status/validation/controller (incl. upsert options), activity snapshots/query/controller, and CSV rules.
 - **Frontend: 21 passed / 0 failed** — direct tests of the actual browser utility in `frontend/src/utils/csvExport.js`: commas, quote doubling, embedded CR/LF/CRLF, tab/newline-only cells, leading tabs/spaces **and** CR/LF before formula prefixes, formula injection for each of `= + - @ |`, numbers never prefixed, empty-row headers-only output, and a DOM-stubbed `downloadCsv` (BOM, anchor click, URL revocation).
 - **Lint:** clean. **Production build:** succeeds.
-- **Dependency audit:** `npm.cmd --prefix backend audit` and `npm.cmd --prefix frontend audit` both report **zero vulnerabilities** (0 info / low / moderate / high / critical), verified 2026-12-11. Re-run anytime with those commands; results reflect the installed lockfiles at audit time.
+- **Dependency audit:** `npm.cmd --prefix backend audit` and `npm.cmd --prefix frontend audit` both reported **zero known vulnerabilities** (0 info / low / moderate / high / critical), verified 2026-12-11. Re-run anytime with those commands; results reflect the installed lockfiles at audit time.
 
 Honest scope note: controller tests **stub the Mongoose models** (in-memory fakes with real filter/sort/page semantics), and the frontend download test stubs Blob/URL/document. These suites prove logic, query construction, and edge-case behaviour — they are **not** live-database or real-browser integration tests.
 
@@ -416,10 +426,6 @@ Honest scope note: controller tests **stub the Mongoose models** (in-memory fake
 
 *Frontend automated test run: 21 tests passed with no failures.*
 
-## Demo Video
-
-> **TODO — demo video not yet recorded.** Suggested flow (2–3 minutes, no claims about an existing recording): add a resource → watch the expiry bell/status update → open Recommendations (expired dev saving vs expired prod review-only) → set a monthly budget and cross the 80% warning → edit + delete a resource and check Activity history persists → export the owner CSV and open it in a spreadsheet. Link the finished recording here (e.g. unlisted video URL or `docs/demo.mp4`) and remove this TODO.
-
 ## AI-Assisted Development & CodeZero Experience
 
 CloudSweep was built with two AI assistants at different stages. They are documented separately and honestly below; final responsibility for requirements, decisions, approvals, and verification rests with the developer. Nothing in this section claims manual or live verification that was not performed.
@@ -447,12 +453,12 @@ CodeZero (the CodeZero agent environment used for this project) was used for arc
 3. **JSX savings-label bug fix.**
    *How CodeZero helped:* diagnosed that the recommendations panel rendered the literal text `{formatCost(...)}` inside a template string, applied the one-character `${ }` interpolation fix, and re-ran frontend lint and the production build (both passed).
    *Independent verification:* the developer requested the exact fix (label must show e.g. `Save $180.00/mo`) and confirmed the corrected line by inspection.
-   *Actual outcome:* the label now interpolates the formatted savings value; calculations, conditions, and styling untouched; lint clean, build succeeded. Left uncommitted for the developer, per instructions.
+   *Actual outcome:* the label now interpolates the formatted savings value; calculations, conditions, and styling untouched; lint clean and production build succeeded.
 
 4. **Backend security review and hardening.**
-   *How CodeZero helped:* reviewed the backend for credential leakage, injection, and unsafe-query risks and hardened it — credential-redacting error logger (MongoDB URIs and sensitive keys scrubbed from every log line), strict no-coercion body/query validation (arrays, bracket-operator objects, and string-numbers rejected before reaching queries), a `simple` query parser so bracket syntax can never become nested NoSQL operators, prototype-safe cost aggregation (`Map`, so `__proto__`/`constructor` owner names cannot pollute objects), generic client-facing error messages, and dependency audits showing **zero vulnerabilities** in both backend and frontend. (Scope is deliberately stated as record/API-level hardening for a local, unauthenticated app — no network-security or compliance claims are made.)
+   *How CodeZero helped:* reviewed backend credential-leakage, injection, and unsafe-query risks, and implemented record/API-level hardening: a logger that redacts MongoDB URI credentials and recognized sensitive-key values; strict no-coercion body/query validation; Express's `simple` query parser for literal bracket-style keys; prototype-safe cost aggregation using `Map`; and generic client-facing messages for unexpected errors. Backend and frontend dependency audits reported **zero known vulnerabilities** on 2026-12-11. This does not provide authentication, network security, or compliance assurance.
    *Independent verification:* the developer required the hardening to be proven by tests rather than asserted — logger redaction tests (URI scrubbing, key masking, circular structures), validation rejection tests for every coercion/injection shape, prototype-pollution regression tests, and re-runs of both dependency audits; all passing as reported under [Testing](#testing).
-   *Actual outcome:* hardening landed in the committed backend (see `014b2e3` “Harden backend validation and production safeguards…” and the advanced-features commit), with audits reporting 0 vulnerabilities in both packages (verified 2026-12-11).
+   *Actual outcome:* hardening landed in the committed backend (see `014b2e3` “Harden backend validation and production safeguards…” and the advanced-features commit), with audits reporting 0 known vulnerabilities in both packages (verified 2026-12-11).
 
 5. **This README.**
    *How CodeZero helped:* reviewed the actual implementation (routers, models, manifests, controllers, dashboard code) and drafted this assessment documentation from verified facts only — including a route-by-route endpoint recount (12), an engines check across every installed dependency, and a working-directory check for dotenv loading.
@@ -483,7 +489,6 @@ CodeZero (the CodeZero agent environment used for this project) was used for arc
 - Utilisation-aware recommendations when telemetry exists; configurable thresholds per environment.
 - Paginated/filtered resource listing API; CI running the four declared commands on every push.
 - Scheduled expiry/budget digests (email/webhook) building on the existing bell data model.
-- Captured screenshots + short demo video replacing the TODO sections.
 
 ## Disclaimer
 
