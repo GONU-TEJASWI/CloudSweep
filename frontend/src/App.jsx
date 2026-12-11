@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { downloadCsv } from './utils/csvExport.js';
 
 const API_URL = 'http://localhost:5000/api'
 const ENVIRONMENTS = ['dev', 'staging', 'prod']
@@ -85,12 +86,68 @@ function Icon({ name, size = 18 }) {
     arrow: <><path d="M7 17 17 7M7 7h10v10" /></>,
     close: <><path d="m18 6-12 12M6 6l12 12" /></>,
     refresh: <><path d="M20 7v5h-5M4 17v-5h5" /><path d="M5.5 9A7 7 0 0 1 18 6l2 2M4 16l2 2a7 7 0 0 0 12.5-3" /></>,
+    download: <><path d="M12 3v12m0 0 4-4m-4 4-4-4" /><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></>,
+    pulse: <><path d="M3 12h4l3-8 4 16 3-8h4" /></>,
+    wallet: <><path d="M3 7a2 2 0 0 1 2-2h13v3" /><path d="M3 7v10a2 2 0 0 0 2 2h14a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H5a2 2 0 0 1-2-2Z" /><path d="M16.5 14h.01" /></>,
+    sparkles: <><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" /></>,
   }
   return (
     <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
       {paths[name]}
     </svg>
   )
+}
+
+// --- CSV export helpers (real loaded API data; escaping/formula safety
+// lives in ./utils/csvExport.js and is covered by its own tests) -------------
+
+function csvDateStamp() {
+  return new Date().toISOString().slice(0, 10)
+}
+
+const RESOURCE_CSV_HEADERS = ['Resource Name', 'Owner', 'Environment', 'Monthly Cost (USD)', 'Expiry Date', 'Expiry Status', 'Days Remaining']
+
+function resourceCsvRow(resource) {
+  return [
+    resource.name || 'Unnamed resource',
+    resource.owner || 'Unassigned',
+    resource.environment || '',
+    Number(resource.cost) || 0,
+    resource.expiryDate ? new Date(resource.expiryDate).toISOString().slice(0, 10) : '',
+    EXPIRY_STATUS_META[getExpiryStatus(resource)].label,
+    resource.daysRemaining === null || resource.daysRemaining === undefined ? '' : resource.daysRemaining,
+  ]
+}
+
+function exportResourcesCsv(items, filename) {
+  downloadCsv(filename, RESOURCE_CSV_HEADERS, items.map(resourceCsvRow))
+}
+
+function formatDateTime(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? '—'
+    : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(date)
+}
+
+function snapshotSummary(activity) {
+  if (activity.action === 'created') return 'Resource created'
+  if (activity.action === 'deleted') return 'Resource deleted'
+  const before = activity.before || {}
+  const after = activity.after || {}
+  const labels = { name: 'name', owner: 'owner', environment: 'environment', cost: 'monthly cost', expiryDate: 'expiry date' }
+  const changed = Object.keys(labels).filter(field => {
+    const a = before[field] instanceof Date ? before[field].toISOString() : before[field]
+    const b = after[field] instanceof Date ? after[field].toISOString() : after[field]
+    return a !== b
+  })
+  return changed.length ? `Changed: ${changed.map(field => labels[field]).join(', ')}` : 'No field changes'
+}
+
+function PriorityBadge({ priority }) {
+  const className = priority === 'High' ? 'priority-high' : priority === 'Medium' ? 'priority-medium' : 'priority-low'
+  return <span className={`priority-badge ${className}`}>{priority}</span>
 }
 
 function MetricCard({ label, value, note, icon, tone, loading, unavailable = false }) {
@@ -215,7 +272,7 @@ function ResourceModal({ resource, onClose, onSave, saving }) {
   )
 }
 
-function ExpirySummary({ resources, loading, hasError, onViewAll, onRetry }) {
+function ExpirySummary({ resources, loading, hasError, onViewAll, onRetry, exportDisabled = false }) {
   const expiringSoon = useMemo(
     () =>
       resources
@@ -231,7 +288,11 @@ function ExpirySummary({ resources, loading, hasError, onViewAll, onRetry }) {
     <article className="panel expiry-summary" aria-label="Upcoming expiry summary">
       <div className="panel-heading expiry-summary-heading">
         <div className="expiry-summary-title"><span className="panel-icon expiry-summary-icon"><Icon name="clock" size={16} /></span><div><h2>Expiring soon</h2><p>Resources expiring within the next 7 days</p></div></div>
-        {expiringSoon.length > 0 && <button className="text-button" onClick={onViewAll}>View all</button>}
+        <span className="panel-heading-actions">
+          {expiringSoon.length > 0 && <button className="text-button" onClick={onViewAll}>View all</button>}
+          <button className="button button-outline export-button" disabled={exportDisabled || expiringSoon.length === 0} onClick={() => exportResourcesCsv(expiringSoon, `cloudsweep-expiring-soon-${csvDateStamp()}.csv`)}><Icon name="download" size={14} /> Export</button>
+          <button className="button button-outline export-button" disabled={exportDisabled} onClick={() => exportResourcesCsv(resources.filter(resource => getExpiryStatus(resource) === 'expired'), `cloudsweep-expired-${csvDateStamp()}.csv`)}><Icon name="download" size={14} /> Export expired</button>
+        </span>
       </div>
       {loading ? (
         <div className="chart-loading"><span className="spinner" />Checking upcoming expiries…</div>
@@ -259,6 +320,218 @@ function ExpirySummary({ resources, loading, hasError, onViewAll, onRetry }) {
         </>
       )}
     </article>
+  )
+}
+
+function RecommendationsPanel({ data, loading, hasError, hasData, onRetry }) {
+  const recommendations = data?.recommendations || []
+  const summary = data?.summary || null
+  const exportDisabled = !hasData || recommendations.length === 0
+
+  function exportCsv() {
+    downloadCsv(
+      `cloudsweep-recommendations-${csvDateStamp()}.csv`,
+      ['Priority', 'Resource Name', 'Owner', 'Environment', 'Monthly Cost (USD)', 'Recommendation Reason', 'Suggested Action', 'Potential Monthly Saving (USD)', 'Potential Annual Saving (USD)', 'Expiry Status', 'Expiry Date', 'Days Remaining'],
+      recommendations.map(rec => [
+        rec.priority,
+        rec.resourceName,
+        rec.owner,
+        rec.environment,
+        Number(rec.monthlyCostUsd) || 0,
+        rec.reason,
+        rec.suggestedAction,
+        Number(rec.potentialMonthlySavingsUsd) || 0,
+        Number(rec.potentialAnnualSavingsUsd) || 0,
+        EXPIRY_STATUS_META[rec.expiryStatus]?.label || rec.expiryStatus || '',
+        rec.expiryDate ? new Date(rec.expiryDate).toISOString().slice(0, 10) : '',
+        rec.daysRemaining === null || rec.daysRemaining === undefined ? '' : rec.daysRemaining,
+      ]),
+    )
+  }
+
+  return (
+    <article className="panel recommendations-panel" id="recommendations" aria-label="Smart cost recommendations">
+      <div className="panel-heading">
+        <div><h2>Smart cost recommendations</h2><p>Rule-based review of expiry and monthly cost. Production savings are never counted.</p></div>
+        <button className="button button-outline export-button" disabled={exportDisabled} onClick={exportCsv}><Icon name="download" size={14} /> Export CSV</button>
+      </div>
+      {loading ? (
+        <div className="chart-loading"><span className="spinner" />Analysing costs…</div>
+      ) : hasError && !hasData ? (
+        <div className="compact-empty"><p>Recommendations are unavailable right now.</p><button className="text-button" onClick={onRetry}>Retry</button></div>
+      ) : recommendations.length === 0 ? (
+        <div className="compact-empty">No cost recommendations right now. Nothing expired, and no non-production resource is at or above the review thresholds.</div>
+      ) : (
+        <>
+          {summary && (
+            <div className="expiry-summary-stats recommendations-stats">
+              <div className="expiry-stat"><span className="expiry-stat-value">{summary.total}</span><span className="expiry-stat-label">Recommendations ({summary.byPriority?.High || 0} high · {summary.byPriority?.Medium || 0} medium · {summary.byPriority?.Low || 0} low)</span></div>
+              <div className="expiry-stat"><span className="expiry-stat-value">{formatCost(summary.potentialMonthlySavingsUsd)}/mo</span><span className="expiry-stat-label">Potential monthly savings (expired non-production only)</span></div>
+              <div className="expiry-stat"><span className="expiry-stat-value">{formatCost(summary.potentialAnnualSavingsUsd)}/yr</span><span className="expiry-stat-label">Potential annual savings · flag threshold {formatCost(summary.highCostThresholdUsd)}/mo</span></div>
+            </div>
+          )}
+          <ul className="recommendations-list">
+            {recommendations.map((rec, index) => (
+              <li key={rec.resourceId || `${rec.resourceName}-${index}`}>
+                <PriorityBadge priority={rec.priority} />
+                <span className="recommendation-main">
+                  <span className="recommendation-name">{rec.resourceName || 'Unnamed resource'} <span className="recommendation-owner">· {rec.owner || 'Unassigned'}</span></span>
+                  <span className="recommendation-reason">{rec.reason} {rec.suggestedAction}</span>
+                </span>
+                <span className={'environment-tag env-' + rec.environment}>{rec.environment || '—'}</span>
+                <span className="recommendation-cost">
+                  <span>{formatCost(rec.monthlyCostUsd)}/mo</span>
+                  <small>{Number(rec.potentialMonthlySavingsUsd) > 0 ? `save ${formatCost(rec.potentialMonthlySavingsUsd)}/mo` : 'review only'}</small>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </article>
+  )
+}
+
+function BudgetPanel({ budget, loading, hasError, hasData, onSaveBudget, savingBudget, onRetry }) {
+  const [editing, setEditing] = useState(false)
+  const [amount, setAmount] = useState('')
+  const [formError, setFormError] = useState('')
+  const configured = Boolean(budget?.configured)
+  const formDisabled = !hasData
+
+  async function submit(event) {
+    event.preventDefault()
+    setFormError('')
+    const value = Number(amount)
+    if (amount.trim() === '' || !Number.isFinite(value) || value <= 0) {
+      setFormError('Enter a monthly budget greater than $0.')
+      return
+    }
+    const saved = await onSaveBudget(value)
+    if (saved) {
+      setEditing(false)
+      setAmount('')
+    }
+  }
+
+  const barPercent = configured && budget.percentageUsed !== null
+    ? Math.min(100, Math.max(0, budget.percentageUsed))
+    : 0
+  const barClass = budget?.status === 'exceeded' ? 'budget-bar-fill-exceeded' : budget?.status === 'warning' ? 'budget-bar-fill-warning' : 'budget-bar-fill-ok'
+  const statusLabel = !configured
+    ? 'Not configured'
+    : budget.status === 'under-budget'
+      ? 'Under budget'
+      : budget.status === 'warning'
+        ? 'Warning — approaching budget'
+        : 'Over budget'
+
+  return (
+    <article className="panel budget-panel" id="budget" aria-label="Monthly budget">
+      <div className="panel-heading">
+        <div><h2>Monthly budget</h2><p>Estimated monthly cost against your configured budget</p></div>
+        <span className="panel-icon"><Icon name="wallet" /></span>
+      </div>
+      {loading ? (
+        <div className="chart-loading"><span className="spinner" />Loading budget…</div>
+      ) : hasError && !hasData ? (
+        <div className="compact-empty"><p>Budget data is unavailable right now.</p><button className="text-button" onClick={onRetry}>Retry</button></div>
+      ) : (
+        <>
+          <div className="expiry-summary-stats budget-stats">
+            <div className="expiry-stat"><span className="expiry-stat-value">{formatCost(budget?.totalMonthlySpendUsd)}</span><span className="expiry-stat-label">Estimated monthly cost</span></div>
+            <div className="expiry-stat"><span className="expiry-stat-value">{configured ? formatCost(budget.monthlyBudgetUsd) : '—'}</span><span className="expiry-stat-label">Monthly budget</span></div>
+            <div className="expiry-stat"><span className="expiry-stat-value">{configured ? `${budget.percentageUsed}%` : '—'}</span><span className="expiry-stat-label">Budget used</span></div>
+          </div>
+          {configured && (
+            <>
+              <div className="budget-bar" role="progressbar" aria-valuenow={Math.round(barPercent)} aria-valuemin="0" aria-valuemax="100" aria-label={statusLabel}>
+                <span className={`budget-bar-fill ${barClass}`} style={{ width: `${barPercent}%` }} />
+              </div>
+              <div className="budget-status-row">
+                <span className={`budget-status budget-status-${budget.status}`}>{statusLabel}</span>
+                {budget.status === 'exceeded'
+                  ? <span className="budget-note">{formatCost(budget.excessAmountUsd)} over budget</span>
+                  : <span className="budget-note">{formatCost(budget.remainingBudgetUsd)} remaining</span>}
+              </div>
+            </>
+          )}
+          {!configured && <p className="budget-note">No monthly budget configured yet. Set one to get utilisation and warning thresholds.</p>}
+          {editing || !configured ? (
+            <form className="budget-form" onSubmit={submit}>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={amount}
+                disabled={formDisabled}
+                onChange={event => setAmount(event.target.value)}
+                placeholder={configured ? String(budget.monthlyBudgetUsd) : 'e.g. 5000'}
+                aria-label="Monthly budget in USD"
+              />
+              <button type="submit" className="button button-primary" disabled={formDisabled || savingBudget}>{savingBudget ? 'Saving…' : configured ? 'Save budget' : 'Set budget'}</button>
+              {configured && <button type="button" className="button button-muted" onClick={() => { setEditing(false); setFormError('') }}>Cancel</button>}
+            </form>
+          ) : (
+            <button className="button button-outline" disabled={formDisabled} onClick={() => { setAmount(String(budget.monthlyBudgetUsd)); setEditing(true) }}>Edit budget</button>
+          )}
+          {formError && <p className="inline-error">{formError}</p>}
+        </>
+      )}
+    </article>
+  )
+}
+
+function ActivityPanel({ activities, page, total, totalPages, loading, hasError, filter, nameSearch, onFilterChange, onNameSearchChange, onPageChange, onRetry }) {
+  const actionMeta = {
+    created: { label: 'Created', icon: 'plus' },
+    updated: { label: 'Updated', icon: 'edit' },
+    deleted: { label: 'Deleted', icon: 'trash' },
+  }
+
+  return (
+    <section className="panel activity-panel" id="activity" aria-label="Activity history">
+      <div className="panel-heading">
+        <div><h2>Activity history</h2><p>Successful resource creations, updates, and deletions — newest first</p></div>
+        <span className="panel-icon"><Icon name="pulse" /></span>
+      </div>
+      <div className="toolbar activity-toolbar">
+        <label className="filter-select"><span>Action</span><select value={filter} onChange={event => onFilterChange(event.target.value)} aria-label="Filter activities by action"><option value="all">All actions</option><option value="created">Created</option><option value="updated">Updated</option><option value="deleted">Deleted</option></select></label>
+        <label className="search-box activity-search"><Icon name="search" size={17} /><input value={nameSearch} onChange={event => onNameSearchChange(event.target.value)} placeholder="Search by resource name…" aria-label="Search activities by resource name" /></label>
+      </div>
+      {loading ? (
+        <div className="table-loading"><span className="spinner" />Loading activity history…</div>
+      ) : hasError && activities.length === 0 ? (
+        <div className="compact-empty"><p>Activity history is unavailable right now.</p><button className="text-button" onClick={onRetry}>Retry</button></div>
+      ) : activities.length === 0 ? (
+        <div className="compact-empty">No activity recorded yet. Creates, edits, and deletions will appear here.</div>
+      ) : (
+        <ul className="activity-list">
+          {activities.map(activity => {
+            const meta = actionMeta[activity.action] || { label: activity.action, icon: 'pulse' }
+            return (
+              <li key={activity._id || `${activity.resourceId}-${activity.createdAt}`}>
+                <span className={`activity-icon activity-${activity.action}`}><Icon name={meta.icon} size={15} /></span>
+                <span className="activity-main">
+                  <strong>{activity.resourceName || 'Unnamed resource'}</strong>
+                  <small>{meta.label} · {snapshotSummary(activity)}</small>
+                </span>
+                <span className={'environment-tag env-' + activity.environment}>{activity.environment || '—'}</span>
+                <span className="activity-time">{formatDateTime(activity.createdAt)}</span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      <div className="activity-footer">
+        <span className="activity-notice">Activity history is operational history only and is not an authenticated or tamper-proof audit trail.</span>
+        <span className="activity-pagination">
+          <button className="button button-outline pagination-button" disabled={loading || page <= 1} onClick={() => onPageChange(page - 1)}>Previous</button>
+          <span>Page {page} of {Math.max(totalPages, 1)}{total > 0 ? ` · ${total} activities` : ''}</span>
+          <button className="button button-outline pagination-button" disabled={loading || totalPages === 0 || page >= totalPages} onClick={() => onPageChange(page + 1)}>Next</button>
+        </span>
+      </div>
+    </section>
   )
 }
 
@@ -396,21 +669,69 @@ function App() {
   const [modalResource, setModalResource] = useState(null)
   const [showResourceModal, setShowResourceModal] = useState(false)
   const [deleteResource, setDeleteResource] = useState(null)
+  const [recommendationsData, setRecommendationsData] = useState(null)
+  const [budget, setBudget] = useState(null)
+  const [savingBudget, setSavingBudget] = useState(false)
+  const [activities, setActivities] = useState([])
+  const [activityPage, setActivityPage] = useState(1)
+  const [activityLimit] = useState(10)
+  const [activityTotal, setActivityTotal] = useState(0)
+  const [activityTotalPages, setActivityTotalPages] = useState(0)
+  const [activityFilter, setActivityFilter] = useState('all')
+  const [activityNameSearch, setActivityNameSearch] = useState('')
+  const [activityLoading, setActivityLoading] = useState(false)
+  const [activityError, setActivityError] = useState(false)
+  const [activityWarning, setActivityWarning] = useState('')
+  // Latest activity paging/filter state for callbacks that must not change
+  // identity (60s refresh, mount load). A sequence counter guards against
+  // slow earlier responses overwriting newer search results.
+  const activityStateRef = useRef({ page: 1, filter: 'all', name: '' })
+  const activityRequestRef = useRef(0)
+
+  const loadActivities = useCallback(async (page = 1, filter = 'all', name = '') => {
+    const requestId = (activityRequestRef.current += 1)
+    activityStateRef.current = { page, filter, name }
+    setActivityLoading(true)
+    setActivityError(false)
+    try {
+      const params = new URLSearchParams({ page: String(page), limit: String(activityLimit) })
+      if (filter && filter !== 'all') params.set('action', filter)
+      if (name && name.trim()) params.set('resourceName', name.trim())
+      const data = await request(`/activities?${params.toString()}`)
+      if (requestId !== activityRequestRef.current) return data // stale response
+      setActivities(Array.isArray(data?.activities) ? data.activities : [])
+      setActivityPage(Number(data?.page) || page)
+      setActivityTotal(Number(data?.total) || 0)
+      setActivityTotalPages(Number(data?.totalPages) || 0)
+      return data
+    } catch {
+      if (requestId === activityRequestRef.current) setActivityError(true)
+      return null
+    } finally {
+      if (requestId === activityRequestRef.current) setActivityLoading(false)
+    }
+  }, [activityLimit])
 
   const loadDashboard = useCallback(async (background = false) => {
     if (background) setRefreshing(true)
     else setLoading(true)
     setError('')
     try {
-      const [resourceData, expiredData, costData] = await Promise.all([
+      const [resourceData, expiredData, costData, recommendationData, budgetData] = await Promise.all([
         request('/resources'),
         request('/expired-resources'),
         request('/costs/grouped-by-owner'),
+        request('/costs/recommendations'),
+        request('/budget'),
       ])
       setResources(getArray(resourceData, 'resources'))
       setExpiredResources(getArray(expiredData, 'expired resources'))
       setOwnerCosts(getArray(costData, 'grouped costs'))
+      setRecommendationsData(recommendationData && typeof recommendationData === 'object' ? recommendationData : null)
+      setBudget(budgetData && typeof budgetData === 'object' ? budgetData : null)
       setConnectionState('connected')
+      const current = activityStateRef.current
+      await loadActivities(current.page, current.filter, current.name)
     } catch (loadError) {
       setConnectionState('disconnected')
       setError(loadError.message || 'Unable to load dashboard data.')
@@ -418,7 +739,7 @@ function App() {
       setLoading(false)
       setRefreshing(false)
     }
-  }, [])
+  }, [loadActivities])
 
   useEffect(() => {
     const timer = window.setTimeout(() => loadDashboard(), 0)
@@ -451,10 +772,11 @@ function App() {
     try {
       const editing = modalResource && modalResource !== 'new'
       const id = modalResource?._id || modalResource?.id
-      await request(editing ? `/resources/${encodeURIComponent(id)}` : '/resources', {
+      const saved = await request(editing ? `/resources/${encodeURIComponent(id)}` : '/resources', {
         method: editing ? 'PUT' : 'POST',
         body: JSON.stringify(payload),
       })
+      maybeWarnActivityNotRecorded(saved)
       setShowResourceModal(false)
       setModalResource(null)
       setNotice(editing ? 'Resource updated successfully.' : 'Resource added successfully.')
@@ -473,10 +795,11 @@ function App() {
     setError('')
     try {
       const id = deleteResource._id || deleteResource.id
-      await request(`/resources/${encodeURIComponent(id)}`, {
+      const deleted = await request(`/resources/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         ...(production ? { headers: { 'X-Confirm-Delete': 'true' } } : {}),
       })
+      maybeWarnActivityNotRecorded(deleted)
       setDeleteResource(null)
       setNotice('Resource deleted successfully.')
       await loadDashboard(true)
@@ -492,6 +815,28 @@ function App() {
     setShowResourceModal(true)
   }
 
+  async function saveBudget(amount) {
+    setSavingBudget(true)
+    setError('')
+    try {
+      const updated = await request('/budget', { method: 'PUT', body: JSON.stringify({ monthlyBudgetUsd: amount }) })
+      setBudget(updated)
+      setNotice('Monthly budget saved.')
+      return updated
+    } catch (budgetError) {
+      setError(budgetError.message || 'Unable to save the monthly budget.')
+      return null
+    } finally {
+      setSavingBudget(false)
+    }
+  }
+
+  function maybeWarnActivityNotRecorded(result) {
+    if (result?.activityRecorded === false) {
+      setActivityWarning('Your changes were saved, but the activity log entry could not be recorded. The activity history may be missing this change.')
+    }
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -499,8 +844,11 @@ function App() {
         <div className="workspace-label">WORKSPACE</div>
         <nav className="side-nav" aria-label="Main navigation">
           <a className="nav-item selected" href="#overview"><Icon name="grid" />Overview</a>
-          <a className="nav-item" href="#resources"><Icon name="layers" />Resources<span className="nav-count">{resources.length}</span></a>
+          <a className="nav-item" href="#resources"><Icon name="layers" />Resources<span className="nav-count">{connectionState === 'disconnected' && resources.length === 0 ? '—' : resources.length}</span></a>
           <a className="nav-item" href="#costs"><Icon name="chart" />Cost insights</a>
+          <a className="nav-item" href="#recommendations"><Icon name="sparkles" />Recommendations</a>
+          <a className="nav-item" href="#budget"><Icon name="wallet" />Budget</a>
+          <a className="nav-item" href="#activity"><Icon name="pulse" />Activity</a>
         </nav>
         <div className="sidebar-bottom">
           <div className="sidebar-status"><span className={connectionState === 'connected' ? 'online-dot' : connectionState === 'disconnected' ? 'online-dot offline-dot' : 'online-dot loading-dot'} /><span>{connectionState === 'connected' ? <><b>All systems operational</b><small>CloudSweep API connected</small></> : connectionState === 'disconnected' ? <><b>API disconnected</b><small>CloudSweep API unavailable</small></> : <><b>Connecting…</b><small>Checking CloudSweep API</small></>}</span></div>
@@ -522,6 +870,7 @@ function App() {
 
           {error && <div className="alert alert-error" role="alert"><span>{error}</span><button onClick={() => loadDashboard(true)} className="text-button">Try again</button><button className="alert-close" onClick={() => setError('')} aria-label="Dismiss error"><Icon name="close" size={16} /></button></div>}
           {notice && <div className="alert alert-success" role="status"><span className="success-check">✓</span>{notice}<button className="alert-close" onClick={() => setNotice('')} aria-label="Dismiss notification"><Icon name="close" size={16} /></button></div>}
+          {activityWarning && <div className="alert alert-warning" role="alert"><Icon name="bell" size={16} /><span>{activityWarning}</span><button className="alert-close" onClick={() => setActivityWarning('')} aria-label="Dismiss activity warning"><Icon name="close" size={16} /></button></div>}
 
           <section className="metric-grid" aria-label="Resource summary">
             <MetricCard label="Total resources" value={resources.length} note="Across all environments" icon="layers" tone="violet" loading={loading} unavailable={connectionState === 'disconnected' && resources.length === 0} />
@@ -531,7 +880,7 @@ function App() {
             <MetricCard label="Expired resource cost" value={formatCost(expiredCost)} note="Potential savings" icon="arrow" tone="red" loading={loading} unavailable={connectionState === 'disconnected' && expiredResources.length === 0} />
           </section>
 
-          <ExpirySummary resources={resources} loading={loading} hasError={connectionState === 'disconnected'} onRetry={() => loadDashboard(true)} onViewAll={() => { setStatusFilter('expiring-soon'); setSearch(''); setEnvironmentFilter('all'); document.getElementById('resources')?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }} />
+          <ExpirySummary resources={resources} loading={loading} hasError={connectionState === 'disconnected'} exportDisabled={connectionState === 'disconnected' && resources.length === 0} onRetry={() => loadDashboard(true)} onViewAll={() => { setStatusFilter('expiring-soon'); setSearch(''); setEnvironmentFilter('all'); document.getElementById('resources')?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }} />
 
           <section className="insights-grid" id="costs">
             <article className="panel">
@@ -545,7 +894,7 @@ function App() {
           </section>
 
           <section className="panel owner-panel">
-            <div className="panel-heading"><div><h2>Owner cost breakdown</h2><p>Compare active and expired resource spend</p></div><span className="table-count">{ownerCosts.length} owners</span></div>
+            <div className="panel-heading"><div><h2>Owner cost breakdown</h2><p>Compare active and expired resource spend</p></div><span className="panel-heading-actions"><button className="button button-outline export-button" disabled={connectionState === 'disconnected' && ownerCosts.length === 0} onClick={() => downloadCsv(`cloudsweep-owner-costs-${csvDateStamp()}.csv`, ['Owner', 'Active Cost (USD)', 'Expired Cost (USD)', 'Total Cost (USD)'], ownerCosts.map(item => [item.owner || 'Unassigned', Number(item.active) || 0, Number(item.expired) || 0, Number(item.total) || 0]))}><Icon name="download" size={14} /> Export CSV</button><span className="table-count">{ownerCosts.length} owners</span></span></div>
             {loading ? <div className="chart-loading"><span className="spinner" />Loading owner costs…</div> : connectionState === 'disconnected' && ownerCosts.length === 0 ? <div className="compact-empty">Owner cost data unavailable — API disconnected.</div> : ownerCosts.length === 0 ? <div className="compact-empty">No owner cost data to display yet.</div> : (
               <div className="owner-table-wrap"><table className="owner-table"><thead><tr><th>OWNER</th><th>ACTIVE COST</th><th>EXPIRED COST</th><th>TOTAL COST</th></tr></thead><tbody>
                 {ownerCosts.map((item, index) => <tr key={item.owner || index}><td><span className="owner-avatar">{(item.owner || '?').slice(0, 1).toUpperCase()}</span><strong>{item.owner || 'Unassigned'}</strong></td><td>{formatCost(item.active)}</td><td className={Number(item.expired) > 0 ? 'expired-value' : ''}>{formatCost(item.expired)}</td><td className="total-value">{formatCost(item.total)}</td></tr>)}
@@ -554,7 +903,7 @@ function App() {
           </section>
 
           <section className="panel resources-panel" id="resources">
-            <div className="resource-heading"><div><h2>Cloud resources</h2><p>Manage and monitor your deployed infrastructure</p></div><button className="button button-outline refresh-button" onClick={() => loadDashboard(true)} disabled={refreshing} aria-label="Refresh resources"><Icon name="refresh" size={16} />{refreshing ? 'Refreshing…' : 'Refresh'}</button></div>
+            <div className="resource-heading"><div><h2>Cloud resources</h2><p>Manage and monitor your deployed infrastructure</p></div><span className="panel-heading-actions"><button className="button button-outline export-button" disabled={resources.length === 0 || (connectionState === 'disconnected' && resources.length === 0)} onClick={() => exportResourcesCsv(resources, `cloudsweep-resources-${csvDateStamp()}.csv`)}><Icon name="download" size={14} /> Export all</button><button className="button button-outline export-button" disabled={filteredResources.length === 0} onClick={() => exportResourcesCsv(filteredResources, `cloudsweep-filtered-resources-${csvDateStamp()}.csv`)}><Icon name="download" size={14} /> Export filtered</button><button className="button button-outline refresh-button" onClick={() => loadDashboard(true)} disabled={refreshing} aria-label="Refresh resources"><Icon name="refresh" size={16} />{refreshing ? 'Refreshing…' : 'Refresh'}</button></span></div>
             <div className="toolbar">
               <label className="search-box"><Icon name="search" size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search resources or owners…" aria-label="Search resources or owners" />{search && <button className="clear-search" onClick={() => setSearch('')} aria-label="Clear search"><Icon name="close" size={15} /></button>}</label>
               <label className="filter-select"><span>Environment</span><select value={environmentFilter} onChange={event => setEnvironmentFilter(event.target.value)}><option value="all">All environments</option>{ENVIRONMENTS.map(environment => <option key={environment} value={environment}>{environment}</option>)}</select></label>
@@ -584,6 +933,26 @@ function App() {
             )}
             {!loading && resources.length > 0 && <div className="table-footer"><span>Showing <b>{filteredResources.length}</b> of <b>{resources.length}</b> resources</span><span>{connectionState === 'disconnected' ? 'Showing last loaded data — API disconnected' : 'Data synced with CloudSweep API'}</span></div>}
           </section>
+
+          <RecommendationsPanel data={recommendationsData} loading={loading} hasError={connectionState === 'disconnected'} hasData={recommendationsData !== null || resources.length > 0} onRetry={() => loadDashboard(true)} />
+
+          <BudgetPanel budget={budget} loading={loading} hasError={connectionState === 'disconnected'} hasData={budget !== null || resources.length > 0} savingBudget={savingBudget} onSaveBudget={saveBudget} onRetry={() => loadDashboard(true)} />
+
+          <ActivityPanel
+            activities={activities}
+            page={activityPage}
+            limit={activityLimit}
+            total={activityTotal}
+            totalPages={activityTotalPages}
+            loading={activityLoading}
+            hasError={activityError}
+            filter={activityFilter}
+            nameSearch={activityNameSearch}
+            onFilterChange={value => { setActivityFilter(value); setActivityPage(1); loadActivities(1, value, activityStateRef.current.name) }}
+            onNameSearchChange={value => { setActivityNameSearch(value); setActivityPage(1); loadActivities(1, activityStateRef.current.filter, value) }}
+            onPageChange={nextPage => { setActivityPage(nextPage); loadActivities(nextPage, activityStateRef.current.filter, activityStateRef.current.name) }}
+            onRetry={() => loadActivities(activityStateRef.current.page, activityStateRef.current.filter, activityStateRef.current.name)}
+          />
 
           <footer className="page-footer"><span>CloudSweep <span>·</span> Cloud resource management</span><span>Built for a more efficient cloud.</span></footer>
         </div>

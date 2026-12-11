@@ -2,7 +2,11 @@ const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
 const Resource = require('./src/models/Resource');
+const Budget = require('./src/models/Budget');
+const Activity = require('./src/models/Activity');
 const resourceRoutes = require('./src/routes/resourceRoutes');
+const budgetRoutes = require('./src/routes/budgetRoutes');
+const activityRoutes = require('./src/routes/activityRoutes');
 const { port, mongoUri } = require('./src/config/env');
 const { notFound, errorHandler } = require('./src/middleware/errorHandler');
 const { logError } = require('./src/utils/logger');
@@ -31,14 +35,18 @@ const startServer = async () => {
     mongoose.connection.on('disconnected', () => console.error('MongoDB disconnected'));
     mongoose.connection.on('reconnected', () => console.log('MongoDB reconnected'));
 
-    // Create the resources collection if it doesn't exist
+    // Create the resources/budgets collections if they don't exist
     await Resource.init(); // ensures model is registered; collection created lazily by Mongoose
+    await Budget.init();
+    await Activity.init();
 
     app.use(cors());
     app.use(express.json());
 
     // API routes, all under /api
     app.use('/api', resourceRoutes);
+    app.use('/api', budgetRoutes);
+    app.use('/api', activityRoutes);
 
     app.get('/api/health', (req, res) => {
       if (mongoose.connection.readyState !== 1) {

@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test src/middleware/validateResource.test.js src/utils/logger.test.js src/controllers/resourceController.test.js src/utils/expiry.test.js"
+    "test": "node --test src/middleware/validateResource.test.js src/utils/logger.test.js src/controllers/resourceController.test.js src/utils/expiry.test.js src/utils/recommendations.test.js src/utils/budgetStatus.test.js src/middleware/validateBudget.test.js src/controllers/budgetController.test.js src/utils/activity.test.js src/controllers/activityController.test.js src/utils/csv.test.js"
   },
   "keywords": [],
   "author": "",

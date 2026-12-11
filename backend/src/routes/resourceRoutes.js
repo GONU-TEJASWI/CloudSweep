@@ -13,5 +13,6 @@ router.delete('/resources/:id', productionDeleteConfirmation, resourceController
 
 router.get('/expired-resources', resourceController.expired);
 router.get('/costs/grouped-by-owner', validateResource.validateQuery, resourceController.groupedCosts);
+router.get('/costs/recommendations', resourceController.recommendations);
 
 module.exports = router;

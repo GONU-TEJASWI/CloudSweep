@@ -93,6 +93,23 @@ Resource.insertMany = async () => {
 
 const controller = require('./resourceController');
 
+// --- Activity recording stubs -----------------------------------------------
+// recordActivity persists via Activity.create; stub it so controller tests
+// can assert exactly what was (or was not) recorded without MongoDB.
+// `activityFailNext` makes the next persistence attempt throw.
+
+const Activity = require('../models/Activity');
+const activityRecords = [];
+let activityFailNext = false;
+Activity.create = async (record) => {
+  if (activityFailNext) {
+    activityFailNext = false;
+    throw new Error('activity store unavailable');
+  }
+  activityRecords.push(record);
+  return record;
+};
+
 // --- Helpers ----------------------------------------------------------------
 
 function mockRes() {
@@ -135,6 +152,8 @@ beforeEach(() => {
   calls.findOneAndUpdate = [];
   onBeforeDelete = null;
   onBeforeUpdate = null;
+  activityRecords.length = 0;
+  activityFailNext = false;
 });
 
 // --- remove: atomic conditional delete, never delete-and-restore ------------
@@ -397,4 +416,209 @@ test('groupedCosts regression: expiring-soon cost still counts in the active buc
   assert.equal(entry.active, 40);
   assert.equal(entry.expired, 10);
   assert.equal(entry.total, 50);
+});
+
+// --- recommendations endpoint (real resources via the fake store) -------------
+
+test('recommendations: returns currency/generatedAt/threshold/summary/recommendations from real records', async () => {
+  seed({ _id: 'rc-exp-dev', environment: 'dev', cost: 80, expiryDate: expiryInDays(-3) });
+  seed({ _id: 'rc-exp-prod', environment: 'prod', cost: 500, expiryDate: expiryInDays(-1) });
+  seed({ _id: 'rc-high', environment: 'staging', cost: 300, expiryDate: expiryInDays(20) });
+  seed({ _id: 'rc-cheap', environment: 'dev', cost: 5, expiryDate: null });
+  const res = mockRes();
+
+  await controller.recommendations({ query: {}, headers: {} }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.currency, 'USD');
+  assert.equal(res.body.highCostThresholdUsd, 250);
+  assert.equal(typeof res.body.generatedAt, 'string');
+  assert.ok(!Number.isNaN(Date.parse(res.body.generatedAt)));
+  assert.equal(res.body.summary.total, 3);
+  assert.deepEqual(res.body.summary.byPriority, { High: 1, Medium: 2, Low: 0 });
+  assert.equal(res.body.summary.potentialMonthlySavingsUsd, 80);
+  assert.equal(res.body.summary.potentialAnnualSavingsUsd, 960);
+  const ids = res.body.recommendations.map((r) => r.resourceId);
+  assert.ok(ids.includes('rc-exp-dev'));
+  assert.ok(!ids.includes('rc-cheap'));
+  const prodRec = res.body.recommendations.find((r) => r.resourceId === 'rc-exp-prod');
+  assert.equal(prodRec.potentialMonthlySavingsUsd, 0);
+});
+
+test('recommendations: empty inventory -> empty list with zeroed summary', async () => {
+  const res = mockRes();
+  await controller.recommendations({ query: {}, headers: {} }, res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.recommendations, []);
+  assert.equal(res.body.summary.total, 0);
+  assert.equal(res.body.summary.potentialMonthlySavingsUsd, 0);
+});
+
+// --- Activity recording on successful mutations only -------------------------
+// The fake Resource.prototype.save (above) throws by design for
+// remove/update; create-path tests swap in a working save temporarily.
+
+function withWorkingSave(fn) {
+  const original = Resource.prototype.save;
+  Resource.prototype.save = async function () {
+    store.set(String(this._id || 'saved-1'), {
+      _id: String(this._id || 'saved-1'),
+      name: this.name,
+      owner: this.owner,
+      environment: this.environment,
+      cost: this.cost,
+      expiryDate: this.expiryDate,
+    });
+    return this;
+  };
+  return (async () => {
+    try {
+      await fn();
+    } finally {
+      Resource.prototype.save = original;
+    }
+  })();
+}
+
+test('create: successful save records a created activity with the after snapshot', async () => {
+  await withWorkingSave(async () => {
+    const res = mockRes();
+    await controller.create(
+      {
+        body: { name: 'New API', owner: 'team-a', environment: 'dev', cost: 42, expiryDate: null },
+        headers: {},
+      },
+      res,
+    );
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.body.activityRecorded, undefined);
+    assert.equal(activityRecords.length, 1);
+    const rec = activityRecords[0];
+    assert.equal(rec.action, 'created');
+    assert.equal(rec.resourceName, 'New API');
+    assert.equal(rec.environment, 'dev');
+    assert.equal(rec.before, null);
+    assert.equal(rec.after.name, 'New API');
+    assert.equal(rec.after.cost, 42);
+  });
+});
+
+test('create: activity persistence failure still returns 201 with activityRecorded:false', async () => {
+  activityFailNext = true;
+  await withWorkingSave(async () => {
+    const res = mockRes();
+    await controller.create(
+      {
+        body: { name: 'New API', owner: 'team-a', environment: 'dev', cost: 42, expiryDate: null },
+        headers: {},
+      },
+      res,
+    );
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.body.activityRecorded, false);
+    assert.equal(res.body.name, 'New API');
+    assert.equal(activityRecords.length, 0);
+  });
+});
+
+test('update: successful edit records updated with full before/after snapshots', async () => {
+  seed({ environment: 'dev', name: 'Old', cost: 10 });
+  const res = mockRes();
+  await controller.update(
+    { params: { id: 'r1' }, body: { name: 'New', cost: 25 }, headers: {} },
+    res,
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.activityRecorded, undefined);
+  assert.equal(activityRecords.length, 1);
+  const rec = activityRecords[0];
+  assert.equal(rec.action, 'updated');
+  assert.equal(rec.before.name, 'Old');
+  assert.equal(rec.before.cost, 10);
+  assert.equal(rec.after.name, 'New');
+  assert.equal(rec.after.cost, 25);
+  assert.equal(rec.resourceName, 'New');
+});
+
+test('update: activity persistence failure returns success with activityRecorded:false', async () => {
+  seed({ environment: 'dev', name: 'Old', cost: 10 });
+  activityFailNext = true;
+  const res = mockRes();
+  await controller.update(
+    { params: { id: 'r1' }, body: { cost: 99 }, headers: {} },
+    res,
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.activityRecorded, false);
+  assert.equal(res.body.cost, 99); // operation itself succeeded
+  assert.equal(activityRecords.length, 0);
+});
+
+test('update: blocked prod downgrade records nothing', async () => {
+  seed({ environment: 'prod', name: 'API' });
+  const res = mockRes();
+  await controller.update(
+    { params: { id: 'r1' }, body: { environment: 'dev' }, headers: {} },
+    res,
+  );
+  assert.equal(res.statusCode, 403);
+  assert.equal(activityRecords.length, 0);
+});
+
+test('update: concurrent conflict (409) records nothing', async () => {
+  seed({ environment: 'dev', name: 'Old' });
+  onBeforeUpdate = () => {
+    store.get('r1').environment = 'staging';
+  };
+  const res = mockRes();
+  await controller.update(
+    { params: { id: 'r1' }, body: { name: 'New' }, headers: {} },
+    res,
+  );
+  assert.equal(res.statusCode, 409);
+  assert.equal(activityRecords.length, 0);
+});
+
+test('remove: successful delete records deleted; history survives resource removal', async () => {
+  seed({ environment: 'dev', name: 'Doomed', cost: 33 });
+  const res = mockRes();
+  await controller.remove({ params: { id: 'r1' }, headers: {} }, res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { message: 'Resource deleted' });
+  assert.equal(store.has('r1'), false); // resource gone...
+  assert.equal(activityRecords.length, 1); // ...history remains in the Activity store
+  const rec = activityRecords[0];
+  assert.equal(rec.action, 'deleted');
+  assert.equal(rec.resourceName, 'Doomed');
+  assert.equal(rec.environment, 'dev');
+  assert.equal(rec.before.name, 'Doomed');
+  assert.equal(rec.before.cost, 33);
+  assert.equal(rec.after, null);
+});
+
+test('remove: activity persistence failure still deletes, flagged activityRecorded:false', async () => {
+  seed({ environment: 'dev', name: 'Doomed' });
+  activityFailNext = true;
+  const res = mockRes();
+  await controller.remove({ params: { id: 'r1' }, headers: {} }, res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { message: 'Resource deleted', activityRecorded: false });
+  assert.equal(store.has('r1'), false);
+  assert.equal(activityRecords.length, 0);
+});
+
+test('remove: blocked unconfirmed prod delete records nothing', async () => {
+  seed({ environment: 'prod' });
+  const res = mockRes();
+  await controller.remove({ params: { id: 'r1' }, headers: {} }, res);
+  assert.equal(res.statusCode, 403);
+  assert.equal(activityRecords.length, 0);
+  assert.equal(store.has('r1'), true);
+});
+
+test('remove: missing resource (404) records nothing', async () => {
+  const res = mockRes();
+  await controller.remove({ params: { id: ABSENT_ID }, headers: {} }, res);
+  assert.equal(res.statusCode, 404);
+  assert.equal(activityRecords.length, 0);
 });
